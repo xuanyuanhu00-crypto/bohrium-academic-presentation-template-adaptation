@@ -11,6 +11,8 @@ python3 /skills/weekly-skill/scripts/adapter.py verify /app/work/plan.json --ppt
 
 The helper validates the live slide→layout→master→theme relationships, including the master registered by the presentation and the layout registered by the master. It checks the exact canvas, slide count, theme/layout/master bytes, native presenter text and actual editable slot contents. The source and target are kept separate. A plan can either fill placeholders on usable target slides or instantiate a slide from an actual target layout.
 
+The verifier reopens each planned named picture and checks the embedded source bytes. For a direct, unrotated picture it records the picture rectangle and its intersection with the actual slide canvas in EMU. An absent or hidden required picture, empty rectangle or zero-area intersection fails verification. A partly visible picture remains editable and is marked `partially_visible` for an explicit review of the crop against the work order. The report records any intrinsic source crop. Inspect actual renders for foreground overlap, source transparency, cropping of labels, inherited geometry, and grouped or rotated pictures. Planned backplates, template decoration and intended overlaps remain available.
+
 Prepare the working target with its real native notes master. If the template has no notes master, open a copy in a compatible editor, add a presenter note to a genuine target slide, and save that copy before adapting. Check the supplied template and the working copy together for required theme, master, layout and geometry. The helper stops on a missing notes master. This caught a local package which passed ZIP inspection yet failed to reopen in PowerPoint.
 
 ## Planning fields

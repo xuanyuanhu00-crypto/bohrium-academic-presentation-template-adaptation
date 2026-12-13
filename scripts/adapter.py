@@ -53,7 +53,31 @@ def source_selection(operation):
     return {key: operation['from_' + key] for key in ('shape_id', 'placeholder') if 'from_' + key in operation}
 
 
-def compile_plan(path):
+def starting_picture(package, slide_part, slide, shape_id):
+    if type(shape_id) is not int:
+        raise ValueError('from_picture_id must be the numeric ID of a directly editable picture')
+    hits = [picture for picture in slide_tree(slide).findall('p:pic', NS)
+            if (identity := picture.find('p:nvPicPr/p:cNvPr', NS)) is not None
+            and identity.get('id') == str(shape_id)]
+    if len(hits) != 1:
+        raise ValueError(f'starting picture ID {shape_id} matched {len(hits)} native pictures')
+    fill = hits[0].find('p:blipFill', NS)
+    crop = fill.find('a:srcRect', NS)
+    if crop is not None and any(int(value) != 0 for value in crop.attrib.values()):
+        raise ValueError(f'starting picture ID {shape_id} is cropped; supply a reviewed visible panel asset')
+    blip = fill.find('a:blip', NS)
+    rid = blip.get(tag('r:embed'))
+    relation = package.relations(slide_part).get(rid)
+    if relation is None or not relation.get('Type', '').endswith('/image') or relation.get('TargetMode') == 'External':
+        raise ValueError(f'starting picture ID {shape_id} does not resolve to an embedded image')
+    asset = target(slide_part, relation.get('Target'))
+    data = package.parts[asset]
+    if not data.startswith(b'\x89PNG\r\n\x1a\n'):
+        raise ValueError(f'starting picture ID {shape_id} uses {Path(asset).suffix}; provide a reviewed PNG')
+    return asset, data
+
+
+def compile_plan(path, work):
     plan = read_json(path)
     directory = path.resolve().parent
     plan['template'] = str(directory / plan['template'])
@@ -93,9 +117,24 @@ def compile_plan(path):
                                                    if key in operation}})
                 for key in source_selector:
                     operation.pop('from_' + key)
+        pictures = []
         for entry in slide.get('figures', []):
-            entry['source'] = str(directory / entry['source'])
-        trace.append({'position': number, 'starting_slide_part': starting_part, 'transferred': copies})
+            picture_id = entry.pop('from_picture_id', None)
+            if picture_id is None:
+                entry['source'] = str(directory / entry['source'])
+                continue
+            if source_slide is None or 'source' in entry:
+                raise ValueError('figure transfer needs from_slide and exactly one of source or from_picture_id')
+            original_asset, data = starting_picture(starting, starting_part, source_slide, picture_id)
+            digest = sha(data)
+            new_asset = work / f'{digest}.png'
+            new_asset.write_bytes(data)
+            entry['source'] = str(new_asset)
+            pictures.append({'starting_shape_id': picture_id, 'starting_deck': str(starter),
+                             'starting_asset': original_asset,
+                             'target_name': entry['id'], 'asset_sha256': digest})
+        trace.append({'position': number, 'starting_slide_part': starting_part, 'transferred': copies,
+                      'transferred_pictures': pictures})
     return plan, {'starting_pptx_sha256': sha(starter.read_bytes()) if starter else None, 'mapping': trace}
 
 
@@ -130,6 +169,50 @@ def shared_hashes(package):
             if re.match(r'ppt/(theme|slideMasters|slideLayouts)/', part)}
 
 
+def verify_picture(package, part, doc, figure, position):
+    name = figure['id']
+    prefix = f'slide {position}: {name}'
+    tree = slide_tree(doc)
+    pictures = [picture for picture in tree.iter(tag('p:pic'))
+                if (info := picture.find('p:nvPicPr/p:cNvPr', NS)) is not None and info.get('name') == name]
+    if len(pictures) != 1:
+        raise ValueError(f'{prefix}: expected one named picture on the actual slide')
+    picture = pictures[0]
+    info = picture.find('p:nvPicPr/p:cNvPr', NS)
+    if any(child.get('hidden') in ('1', 'true') for element in [picture, *picture.iterancestors(tag('p:grpSp'))]
+           for child in element.xpath('p:nvPicPr/p:cNvPr | p:nvGrpSpPr/p:cNvPr', namespaces=NS)):
+        raise ValueError(f'{prefix}: required picture is hidden')
+    image = picture.find('p:blipFill/a:blip', NS)
+    relation = package.relations(part).get(image.get(tag('r:embed'))) if image is not None else None
+    embedded = package.parts.get(target(part, relation.get('Target'))) if relation is not None else None
+    digest = sha(Path(figure['source']).read_bytes())
+    if embedded is None or sha(embedded) != digest:
+        raise ValueError(f'{prefix}: required picture does not embed the planned source image')
+    result = {'id': name, 'shape_id': int(info.get('id')), 'source_sha256': digest}
+    crop = picture.find('p:blipFill/a:srcRect', NS)
+    if crop is not None:
+        result['source_crop'] = dict(crop.attrib)
+    transform = picture.find('p:spPr/a:xfrm', NS)
+    if picture.getparent() is not tree or transform is None or int(transform.get('rot', 0)) % 21600000:
+        return {**result, 'canvas_visibility': 'render_review_required',
+                'review_reason': 'grouped, rotated or inherited picture transform'}
+    offset = transform.find('a:off', NS)
+    extent = transform.find('a:ext', NS)
+    if offset is None or extent is None:
+        raise ValueError(f'{prefix}: required picture lacks position or dimensions')
+    x, y = (int(offset.get(key)) for key in ('x', 'y'))
+    w, h = (int(extent.get(key)) for key in ('cx', 'cy'))
+    if min(w, h) <= 0:
+        raise ValueError(f'{prefix}: required picture has empty dimensions')
+    left, top = max(0, x), max(0, y)
+    right, bottom = min(package.width, x + w), min(package.height, y + h)
+    if left >= right or top >= bottom:
+        raise ValueError(f'{prefix}: required picture has no visible intersection with the slide canvas')
+    clipped = (left, top, right, bottom) != (x, y, x + w, y + h)
+    return {**result, 'canvas_visibility': 'partially_visible' if clipped else 'within_canvas',
+            'picture_emu': [x, y, w, h], 'intersection_emu': [left, top, right - left, bottom - top]}
+
+
 def verify(plan, output, traced):
     template, finished = Package(Path(plan['template'])), Package(output)
     template_hashes, output_hashes = shared_hashes(template), shared_hashes(finished)
@@ -160,9 +243,10 @@ def verify(plan, output, traced):
             exact = op['paragraphs'] if isinstance(op['paragraphs'], list) else op['paragraphs'].split('\n')
             if paragraphs(selected_shape(doc, selector)) != exact:
                 raise ValueError(f'slide {position}: an editable slot differs from original approved text')
+        pictures = [verify_picture(finished, part, doc, figure, position) for figure in item.get('figures', [])]
         pages.append({'position': position, 'slide_part': part, 'layout': layout, 'master': master, 'theme': theme,
                       'actual_editable_slots': len(item.get('text', [])), 'native_notes_verified': True,
-                      'source_transfer': traced['mapping'][position - 1]})
+                      'source_transfer': traced['mapping'][position - 1], 'planned_pictures': pictures})
     return {'template_sha256': sha(Path(plan['template']).read_bytes()), 'output_sha256': sha(output.read_bytes()),
             'starting_pptx_sha256': traced['starting_pptx_sha256'], 'shared_template_parts_verified': len(template_hashes),
             'verified_canvas_emu': [finished.width, finished.height], 'slides': pages}
@@ -185,26 +269,34 @@ def main():
         else:
             if args.pptx is None:
                 raise ValueError('adapt and verify need --pptx')
-            plan, trace = compile_plan(args.input)
-            protected = {Path(plan['template']).resolve()} | {Path(row['source']).resolve() for row in plan['sources'].values()}
-            protected.update(Path(figure['source']).resolve() for slide in plan['slides']
-                             for figure in slide.get('figures', []))
-            original = read_json(args.input).get('starting_deck')
-            if original:
-                protected.add((args.input.resolve().parent / original).resolve())
-            if args.audit.resolve() in protected or (args.command == 'adapt' and args.pptx.resolve() in protected):
-                raise ValueError('outputs must not replace a source deck, template, or evidence file')
-            if args.command == 'adapt':
-                args.pptx.parent.mkdir(parents=True, exist_ok=True)
-                with TemporaryDirectory(dir=args.pptx.parent) as folder:
-                    step = Path(folder)
+            args.pptx.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=args.pptx.parent) as folder:
+                step = Path(folder)
+                plan, trace = compile_plan(args.input, step)
+                protected = {Path(plan['template']).resolve()} | {Path(row['source']).resolve() for row in plan['sources'].values()}
+                protected.update(Path(figure['source']).resolve() for slide in plan['slides']
+                                 for figure in slide.get('figures', []))
+                original = read_json(args.input).get('starting_deck')
+                if original:
+                    protected.add((args.input.resolve().parent / original).resolve())
+                if args.audit.resolve() in protected or (args.command == 'adapt' and args.pptx.resolve() in protected):
+                    raise ValueError('outputs must not replace a source deck, template, or evidence file')
+                if args.command == 'adapt':
                     spec, deck, ledger = step / 'compiled.json', step / 'candidate.pptx', step / 'evidence.json'
                     dump(spec, plan)
                     build(spec, deck, ledger)
-                    record = verify(plan, deck, trace) | {'page_evidence': read_json(ledger)}
+                    page_evidence = read_json(ledger)
+                    for slide, mapping in zip(page_evidence['slides'], trace['mapping']):
+                        origins = {picture['target_name']: picture for picture in mapping['transferred_pictures']}
+                        for figure in slide['figures']:
+                            origin = origins.get(figure['id'])
+                            if origin:
+                                figure['source'] = origin['starting_deck']
+                                figure['embedded_source_part'] = origin['starting_asset']
+                    record = verify(plan, deck, trace) | {'page_evidence': page_evidence}
                     deck.replace(args.pptx)
-            else:
-                record = verify(plan, args.pptx, trace)
+                else:
+                    record = verify(plan, args.pptx, trace)
         dump(args.audit, record)
         print(json.dumps({'status': 'ok', 'pages': len(record['slides'])}, ensure_ascii=False))
     except (OSError, BadZipFile, E.XMLSyntaxError, TypeError, ValueError, KeyError) as error:

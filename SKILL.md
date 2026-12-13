@@ -15,6 +15,21 @@ Read the case brief and its actual editable template before deciding how to rest
 
 ## Render and verify the deliverable
 
+- After the final editable save, run the template workbench verifier on the actual deck. Confirm each planned source picture is attached to its intended page and intersects the slide canvas. Review any partial intersection, image crop, overlapping author-selected objects, or grouped/rotated placement on the real export. Verify that retained axes, marks, labels, and other essential features remain visible.
 - Verify the actual emitted slide count, layout connections, master registration, theme, presenter notes, editable slots and evidence links. Compare the same input source version and checked contents with the starting deck. Track real changes, unresolved ambiguities and the actual outputs. A correct package check is one part of delivery.
 - Export the final file through an available office renderer. Rasterize all PDF pages at the review size and inspect them. Check typeface substitutions and clipped text, figures and axes, footers, figure references, page order and slide-level claims against the editable deck. Compare PDF page count and canvas proportion to the actual saved PPTX. Preserve the export command, version, output hashes and any fault. Use native workbook or slide charts only where the required editability can be confirmed.
 - Populate `result.json` from the case's original `case_id` and `output_contract`, preserving keys and types. Reference existing editable files, the actual exports, source locators and known limits. If a renderer or font is unavailable, retain usable output and report what the missing dependency prevented. Save a valid partial promptly when source, template or evaluation constraints prevent a complete delivery.
+
+When adapting an uncropped PNG already embedded in the starting slide, use `from_picture_id` with its numeric object ID from `adapter.py inspect` in the figure entry instead of `source`, and keep `from_slide` on that page. Supply the target `box_in`, alt text and evidence. The adapter transfers the original embedded bytes and records their location and digest. If the original is cropped, verify and supply the visible panel asset. Inspect each actual output page for unintended occlusion.
+
+## Render and finish
+
+For a deck at `/app/output/presentation.pptx`, run the bundled renderer:
+
+```bash
+python scripts/delivery.py render /app/output/presentation.pptx /app/output
+```
+
+The command uses LibreOffice, pypdf and pdftoppm. Pass `--count` for the exact requested count. If a version of the deck has been exported by the provided native renderer, pass that same version's PDF via `--native-pdf` and its actual version via `--renderer-version`. The export record identifies supplied versus regenerated files. An optional `--witnesses` JSON such as `{"2":["2.10 mV"]}` verifies exact critical visible text on those PDF pages. Inspect every real preview for figure legibility, logical reading order, clipping and alignment.
+
+Write the original root fields and types from the actual case into `result.json`. Check field presence and deliverable files with `python scripts/delivery.py check-result /input/case.json /app/output/result.json --artifact presentation.pptx --artifact presentation.pdf`. Add the requested artifact paths as needed. When a required export cannot be completed, keep the editable draft and record the actual partial status and reason.
