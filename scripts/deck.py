@@ -239,12 +239,14 @@ def selected_shape(doc, selection):
     return hits[0]
 
 
-def set_text(shape, replacement):
+def set_text(shape, replacement, baseline_runs=None):
     body = shape.find('p:txBody', NS)
     existing = body.findall('a:p', NS)
     replacements = replacement if isinstance(replacement, list) else replacement.split('\n')
     if not replacements or any(not isinstance(value, str) for value in replacements):
         raise ValueError('paragraphs needs at least one string')
+    if baseline_runs is not None and [''.join(text for text, _ in line) for line in baseline_runs] != replacements:
+        raise ValueError('native script runs must preserve each approved paragraph')
     for part in existing:
         body.remove(part)
     for index, value in enumerate(replacements):
@@ -255,11 +257,17 @@ def set_text(shape, replacement):
         end = previous.find('a:endParaRPr', NS) if previous is not None else None
         if settings is not None:
             paragraph.append(deepcopy(settings))
-        if value:
+        runs = baseline_runs[index] if baseline_runs is not None else ([(value, None)] if value else [])
+        for text, offset in runs:
             run = sub(paragraph, 'a:r')
-            if style is not None:
-                run.append(deepcopy(style))
-            sub(run, 'a:t').text = value
+            char_style = deepcopy(style) if style is not None else None
+            if offset is not None:
+                if char_style is None:
+                    char_style = E.Element(tag('a:rPr'))
+                char_style.set('baseline', str(offset))
+            if char_style is not None:
+                run.append(char_style)
+            sub(run, 'a:t').text = text
         if end is not None:
             paragraph.append(deepcopy(end))
 
@@ -515,7 +523,7 @@ def build(spec_path, output, report):
             if ident in changed:
                 raise ValueError(f'{plan["id"]}: selected the same text slot twice')
             changed.add(ident)
-            set_text(shape, operation['paragraphs'])
+            set_text(shape, operation['paragraphs'], operation.get('_baseline_runs'))
             operations.append({'shape_id': ident, 'evidence': references(operation, index, refs)})
         figures = []
         for asset in plan.get('figures', []):

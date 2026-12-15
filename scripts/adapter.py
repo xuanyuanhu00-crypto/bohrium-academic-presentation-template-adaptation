@@ -38,6 +38,28 @@ def paragraphs(shape):
     return result
 
 
+def baseline_runs(shape):
+    lines = []
+    for paragraph in shape.findall('p:txBody/a:p', NS):
+        line = []
+        for node in paragraph.iter():
+            if node.tag == tag('a:br'):
+                lines.append(line)
+                line = []
+            elif node.tag == tag('a:t'):
+                run = node.getparent()
+                style = run.find('a:rPr', NS) if run.tag == tag('a:r') else None
+                baseline = int(style.get('baseline', '0')) if style is not None else 0
+                for index, fragment in enumerate((node.text or '').split('\n')):
+                    if index:
+                        lines.append(line)
+                        line = []
+                    if fragment:
+                        line.append([fragment, baseline])
+        lines.append(line)
+    return lines
+
+
 def native_notes(package, part):
     note = package.related(part, 'notesSlide')
     if not note:
@@ -80,6 +102,7 @@ def compile_plan(path):
             starting_part = source_slide = None
         copies = []
         for operation in slide.get('text', []):
+            operation.pop('_baseline_runs', None)
             source_selector = source_selection(operation)
             if source_selector:
                 if source_slide is None or 'paragraphs' in operation:
@@ -88,6 +111,9 @@ def compile_plan(path):
                 operation['paragraphs'] = paragraphs(source_shape)
                 if not any(item.strip() for item in operation['paragraphs']):
                     raise ValueError('cannot transfer a blank source slot as content')
+                runs = baseline_runs(source_shape)
+                if any(offset for line in runs for _, offset in line):
+                    operation['_baseline_runs'] = runs
                 copies.append({'starting_shape_id': shape_info(source_shape)['shape_id'],
                                'target_selector': {key: operation[key] for key in ('placeholder', 'shape_id')
                                                    if key in operation}})
@@ -158,8 +184,11 @@ def verify(plan, output, traced):
                 inspector = selected_shape(template.read(intended), selector)
                 selector = {'placeholder': shape_info(inspector)['placeholder']}
             exact = op['paragraphs'] if isinstance(op['paragraphs'], list) else op['paragraphs'].split('\n')
-            if paragraphs(selected_shape(doc, selector)) != exact:
+            shape = selected_shape(doc, selector)
+            if paragraphs(shape) != exact:
                 raise ValueError(f'slide {position}: an editable slot differs from original approved text')
+            if '_baseline_runs' in op and baseline_runs(shape) != op['_baseline_runs']:
+                raise ValueError(f'slide {position}: an editable slot lost its scientific script formatting')
         pages.append({'position': position, 'slide_part': part, 'layout': layout, 'master': master, 'theme': theme,
                       'actual_editable_slots': len(item.get('text', [])), 'native_notes_verified': True,
                       'source_transfer': traced['mapping'][position - 1]})
